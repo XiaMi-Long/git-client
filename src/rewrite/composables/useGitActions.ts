@@ -65,7 +65,7 @@ function focusCurrentBranch(): void {
 }
 
 /**
- * 读取当前 merge/cherry-pick 状态和冲突文件。
+ * 读取当前合并、挑拣或撤销状态和冲突文件。
  * @returns {Promise<void>}
  */
 async function refreshOperation(): Promise<void> {
@@ -372,7 +372,7 @@ export function useGitActions() {
   }
 
   /**
-   * 继续当前 merge/pull 或 cherry-pick（内部自动提交）。
+   * 继续当前 merge/pull、cherry-pick 或 revert（内部自动提交）。
    * @returns 操作结果
    */
   async function continueOperation(): Promise<GitActionResult> {
@@ -383,6 +383,9 @@ export function useGitActions() {
       if (operation.value === "cherrypicking") {
         const remote = await invoke<RemoteResult>("git_cherry_pick_continue", { path });
         result = { ok: remote.success, message: remote.message };
+      } else if (operation.value === "reverting") {
+        await invoke<void>("git_revert_continue", { path });
+        result = { ok: true, message: "" };
       } else if (operation.value === "merging" || operation.value === "conflict") {
         const remote = await invoke<RemoteResult>("git_merge_continue", { path });
         result = { ok: remote.success, message: remote.message };
@@ -513,18 +516,18 @@ export function useGitActions() {
   }
 
   /**
-   * 查询右键选中的分支顶端是否可以撤销。查询失败时不显示入口，不打断其他菜单操作。
+   * 查询右键选中的提交是否可以撤销。查询失败时保留其他菜单操作。
    * @param path - 右键发生时的仓库路径
    * @param branchRef - 当前分支的完整引用
-   * @param headHash - 右键选中的完整提交哈希
+   * @param commitHash - 右键选中的完整提交哈希
    * @returns 可供二次确认的撤销对象，无法确认时为 null
    */
   function getIntegrationUndoTarget(
     path: string,
     branchRef: string,
-    headHash: string,
+    commitHash: string,
   ): Promise<IntegrationUndoTarget | null> {
-    return invoke<IntegrationUndoTarget | null>("git_get_integration_undo_target", { path, branchRef, headHash })
+    return invoke<IntegrationUndoTarget | null>("git_get_integration_undo_target", { path, branchRef, commitHash })
       .catch(() => null);
   }
 
@@ -532,7 +535,7 @@ export function useGitActions() {
    * 撤销用户确认的合入，并更新分支、提交历史和工作区状态。
    * @param path - 确认时绑定的原仓库路径
    * @param target - 后端核对过的合入对象，执行时仍会再次校验
-   * @returns 回退的操作结果，失败时沿用 Git 操作的统一反馈
+   * @returns 撤销的操作结果，失败时沿用 Git 操作的统一反馈
    */
   async function undoIntegration(path: string, target: IntegrationUndoTarget): Promise<GitActionResult> {
     return run("取消本次合并", async () => {

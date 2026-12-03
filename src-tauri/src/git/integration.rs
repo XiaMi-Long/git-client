@@ -1,6 +1,6 @@
-//! 撤销当前分支最近一次尚未推送的合入。
+//! 撤销当前分支上的合入，按上游是否包含所选提交选择回退或反向提交。
 //!
-//! 从分支 reflog 识别实际操作和回退点，不根据提交标题或父提交数量猜测操作来源。
+//! 仅本地撤销依赖 reflog 识别合入前的位置，已发布提交按 Git 主线计算反向改动。
 //! @changeLog
 //! - 2026-11-21: Created. 校验合入来源、远程上游和工作区后撤销本地合入。
 //! - 2026-11-21: Updated. 阻止回退覆盖同名或路径冲突的本地忽略文件。
@@ -20,14 +20,24 @@ const MIN_UNDO_GIT_VERSION: (u32, u32) = (2, 34);
 /// 只读查询上游的超时；网络或认证异常不能一直阻塞撤销。
 const UPSTREAM_CHECK_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// 用户确认时绑定实际分支、合入前后提交和上游，避免将已确认的操作用到新的仓库状态。
+/// 用户确认时绑定当前分支、选中的提交及上游，避免将确认用于新的仓库状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntegrationUndoTarget {
     branch_ref: String,
     head_hash: String,
-    previous_hash: String,
+    commit_hash: String,
     upstream: BranchUpstreamTarget,
     upstream_hash: String,
+    #[serde(flatten)]
+    action: IntegrationUndoAction,
+}
+
+/// 未推送的最新合入回到 reflog 记录的位置，已发布的提交用反向提交撤销。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+enum IntegrationUndoAction {
+    Local { previous_hash: String },
+    Published { first_parent: String, is_merge: bool },
 }
 
 /// Git 的 reflog 可区分最新一次移动是挑拣、合并提交还是快进合并。
@@ -65,76 +75,152 @@ pub(super) fn stale_undo_target() -> GitError {
 }
 
 impl GitExecutor {
-    /// 读取选中提交的撤销对象。无法核实任一条件时，不提供撤销入口。
+    /// 读取选中提交的本地资格快照。远程服务器在用户确认后核对。
     pub async fn get_integration_undo_target(
         repo_path: &Path,
         branch_ref: &str,
-        head_hash: &str,
+        commit_hash: &str,
     ) -> GitResult<Option<IntegrationUndoTarget>> {
-        // 1. 选中提交必须仍是当前本地分支顶端，并且有可核对的远程上游。
+        // 当前检出分支与远程上游共同决定撤销方式。
         if !branch_ref.starts_with("refs/heads/") {
             return Ok(None);
         }
         let preview = Self::get_branch_info(repo_path, branch_ref).await?;
-        let is_selected_head = preview.branch.is_current && preview.branch.commit_hash == head_hash;
-        let has_unpushed_commits = !preview.upstream_gone && preview.branch.ahead > 0;
-        if !is_selected_head || !has_unpushed_commits {
+        if !preview.branch.is_current || preview.upstream_gone {
             return Ok(None);
         }
         let Some(upstream) = preview.upstream_target else {
             return Ok(None);
         };
         let head_ref = Self::run_git(repo_path, &["symbolic-ref", "--quiet", "--no-recurse", "HEAD"]).await?;
-        if head_ref.trim_end() != branch_ref {
+        if head_ref.trim_end() != branch_ref
+            || !Self::is_integration_undo_worktree_clean(repo_path, branch_ref).await?
+        {
+            return Ok(None);
+        }
+        let head_hash = preview.branch.commit_hash;
+
+        // 浅克隆可能看不到共同祖先；快照中的提交必须是完整哈希。
+        let shallow = Self::run_git(repo_path, &["rev-parse", "--is-shallow-repository"]).await?;
+        if shallow.trim() != "false"
+            || commit_hash.len() != head_hash.len()
+            || !commit_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Ok(None);
+        }
+        let tracking_commit = format!("{}^{{commit}}", upstream.tracking_ref);
+        let tracking_hash = Self::run_git(repo_path, &["rev-parse", "--verify", &tracking_commit]).await?;
+        let tracking_hash = tracking_hash.trim();
+        // 普通推送应落到本次判断使用的上游。
+        let push_ref = Self::run_git(repo_path, &["rev-parse", "--verify", "--symbolic-full-name", "@{push}"]).await?;
+        if push_ref.trim_end() != upstream.tracking_ref {
             return Ok(None);
         }
 
-        // 2. 从当前分支的记录确定回退位置，并排除无法安全更新文件的情形。
-        let Some(previous_hash) = Self::integration_undo_base(repo_path, branch_ref, head_hash).await? else {
-            return Ok(None);
+        let action = if Self::branch_commit_is_ancestor(repo_path, commit_hash, tracking_hash).await? {
+            // 仅撤销当前分支主线上的提交。合并中的侧线提交应通过合并记录整体撤销。
+            if !Self::branch_commit_is_ancestor(repo_path, tracking_hash, &head_hash).await? {
+                return Ok(None);
+            }
+            let Some(action) = Self::published_undo_action(repo_path, &head_hash, commit_hash).await? else {
+                return Ok(None);
+            };
+            action
+        } else {
+            if head_hash != commit_hash {
+                return Ok(None);
+            }
+            let Some(previous_hash) = Self::integration_undo_base(repo_path, branch_ref, &head_hash).await? else {
+                return Ok(None);
+            };
+            let git_version = Self::detect_version().await?;
+            if (git_version.major, git_version.minor) < MIN_UNDO_GIT_VERSION
+                || Self::integration_changes_submodules(repo_path, &head_hash, &previous_hash).await?
+                || !Self::integration_is_unpublished(repo_path, &head_hash, &previous_hash, tracking_hash).await?
+            {
+                return Ok(None);
+            }
+            IntegrationUndoAction::Local { previous_hash }
         };
-        let git_version = Self::detect_version().await?;
-        if (git_version.major, git_version.minor) < MIN_UNDO_GIT_VERSION {
-            return Ok(None);
-        }
-        if !Self::is_integration_undo_worktree_clean(repo_path, branch_ref).await? {
-            return Ok(None);
-        }
-        if Self::integration_changes_submodules(repo_path, head_hash, &previous_hash).await? {
-            // 撤销只操作当前仓库，不能同时移动子模块的 HEAD，也不能留下错位的子模块状态。
-            return Ok(None);
-        }
 
-        // 3. 未推送标记可能滞后于其他客户端的推送；只读核对服务器上游，不更新任何远程引用。
-        let Some(upstream_hash) =
-            Self::unpublished_integration_upstream(repo_path, head_hash, &previous_hash, &upstream).await?
-        else {
-            return Ok(None);
-        };
         Ok(Some(IntegrationUndoTarget {
             branch_ref: branch_ref.to_owned(),
-            head_hash: head_hash.to_owned(),
-            previous_hash,
+            head_hash,
+            commit_hash: commit_hash.to_owned(),
             upstream,
-            upstream_hash,
+            upstream_hash: tracking_hash.to_owned(),
+            action,
+        }))
+    }
+
+    /// 提取已发布提交的主线父节点，拒绝根提交、侧线提交和会移动子模块指针的反向操作。
+    async fn published_undo_action(
+        repo_path: &Path,
+        head_hash: &str,
+        commit_hash: &str,
+    ) -> GitResult<Option<IntegrationUndoAction>> {
+        let parents = Self::run_git(repo_path, &["rev-list", "--parents", "-n", "1", commit_hash, "--"]).await?;
+        let mut parents = parents.split_whitespace().skip(1);
+        let Some(first_parent) = parents.next() else {
+            return Ok(None);
+        };
+        let is_merge = parents.next().is_some();
+        let boundary = format!("^{first_parent}");
+        let mainline = Self::run_git(repo_path, &["rev-list", "--first-parent", head_hash, &boundary, "--"]).await?;
+        if !mainline.lines().any(|hash| hash == commit_hash)
+            || Self::integration_changes_submodules(repo_path, commit_hash, first_parent).await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(IntegrationUndoAction::Published {
+            first_parent: first_parent.to_owned(),
+            is_merge,
         }))
     }
 
     /// 按用户确认的对象撤销合入，写入前再次核对状态，不能将旧确认用于新提交。
     pub async fn undo_integration(repo_path: &Path, target: &IntegrationUndoTarget) -> GitResult<()> {
-        let current = Self::get_integration_undo_target(repo_path, &target.branch_ref, &target.head_hash).await?;
+        // 其他客户端可能已推送或改写上游。查询时保留本机引用，返回后复核本地快照。
+        let current = Self::get_integration_undo_target(repo_path, &target.branch_ref, &target.commit_hash).await?;
         if current.as_ref() != Some(target) {
             return Err(stale_undo_target());
         }
-        Self::update_head_for_integration_undo(
-            repo_path,
-            &target.branch_ref,
-            &target.head_hash,
-            &target.previous_hash,
-            &target.upstream.tracking_ref,
-            &target.upstream_hash,
-        )
-        .await
+        if !Self::integration_upstream_matches_server(repo_path, &target.upstream, &target.upstream_hash).await? {
+            return Err(stale_undo_target());
+        }
+        match &target.action {
+            IntegrationUndoAction::Local { previous_hash } => {
+                Self::update_head_for_integration_undo(
+                    repo_path,
+                    &target.branch_ref,
+                    &target.head_hash,
+                    previous_hash,
+                    &target.upstream.tracking_ref,
+                    &target.upstream_hash,
+                ).await
+            }
+            IntegrationUndoAction::Published { first_parent, is_merge } => {
+                Self::ensure_no_ignored_integration_overwrite(repo_path, &target.commit_hash, first_parent).await?;
+                let latest_upstream = Self::run_git(repo_path, &["rev-parse", "--verify", &target.upstream.tracking_ref]).await?;
+                let latest = Self::get_branch_info(repo_path, &target.branch_ref).await?;
+                if latest_upstream.trim_end() != target.upstream_hash
+                    || !latest.branch.is_current
+                    || latest.branch.commit_hash != target.head_hash
+                    || latest.upstream_target.as_ref() != Some(&target.upstream)
+                    || !Self::is_integration_undo_worktree_clean(repo_path, &target.branch_ref).await?
+                {
+                    return Err(stale_undo_target());
+                }
+                // Git 负责三方反向应用及冲突状态。以第一父节点为主线，保留目标分支历史。
+                let mut args = vec!["revert", "--no-edit"];
+                if *is_merge {
+                    args.extend(["--mainline", "1"]);
+                }
+                args.extend(["--", &target.commit_hash]);
+                Self::run_git(repo_path, &args).await?;
+                Ok(())
+            }
+        }
     }
 
     /// 只接受当前分支最后一条移动记录，并核对合入前哈希确实属于同一条历史。
@@ -220,6 +306,14 @@ impl GitExecutor {
         from_hash: &str,
         to_hash: &str,
     ) -> GitResult<()> {
+        Self::ensure_no_ignored_integration_overwrite(repo_path, from_hash, to_hash).await?;
+        // 两棵树交给 Git 处理，保留 Git 自身对未提交改动和非忽略文件的检查。
+        Self::run_git(repo_path, &["read-tree", "-m", "-u", "--no-recurse-submodules", from_hash, to_hash]).await?;
+        Ok(())
+    }
+
+    /// 保护反向应用会重新写入的路径，避免覆盖用户本地忽略的文件。
+    async fn ensure_no_ignored_integration_overwrite(repo_path: &Path, from_hash: &str, to_hash: &str) -> GitResult<()> {
         // 仓库可从子目录打开；忽略项必须从仓库根目录读取，才能覆盖工作树中的所有写入路径。
         let repo_root = Self::get_repo_root(repo_path).await?;
         let repo_path = repo_root.as_path();
@@ -254,8 +348,6 @@ impl GitExecutor {
             }
         }
 
-        // 3. 两棵树交给 Git 处理，保留 Git 自身对未提交改动和非忽略文件的检查。
-        Self::run_git(repo_path, &["read-tree", "-m", "-u", "--no-recurse-submodules", from_hash, to_hash]).await?;
         Ok(())
     }
 
@@ -271,45 +363,34 @@ impl GitExecutor {
         }))
     }
 
-    /// 确认服务器仍与本机上游记录一致，且合入引入的提交中没有任何一笔出现在当前分支上游。
-    async fn unpublished_integration_upstream(
+    /// 检查合入引入的提交是否有部分已经出现在上游。
+    async fn integration_is_unpublished(
         repo_path: &Path,
         head_hash: &str,
         previous_hash: &str,
-        upstream: &BranchUpstreamTarget,
-    ) -> GitResult<Option<String>> {
-        // 1. 浅克隆可能看不到共同祖先；默认推送不是上游时，检查上游不足以确认是否已推送。
-        let shallow = Self::run_git(repo_path, &["rev-parse", "--is-shallow-repository"]).await?;
-        if shallow.trim() != "false" {
-            return Ok(None);
-        }
-        let push_ref = Self::run_git(repo_path, &["rev-parse", "--verify", "--symbolic-full-name", "@{push}"]).await?;
-        if push_ref.trim_end() != upstream.tracking_ref {
-            return Ok(None);
-        }
-        let tracking_commit = format!("{}^{{commit}}", upstream.tracking_ref);
-        let tracking_hash = Self::run_git(repo_path, &["rev-parse", "--verify", &tracking_commit]).await?;
-        let tracking_hash = tracking_hash.trim();
-
-        // 2. 比较共同祖先；快进后只推送其中一部分的情况同样不能回退。
+        tracking_hash: &str,
+    ) -> GitResult<bool> {
+        // 快进后只推送其中一部分的情况同样不能回退。
         let bases = Self::run_git_raw(Some(repo_path), &["merge-base", "--all", head_hash, tracking_hash]).await?;
         if !matches!(bases.status.code(), Some(0) | Some(1)) {
-            return Ok(None);
+            return Ok(false);
         }
         for base in String::from_utf8_lossy(&bases.stdout).lines() {
             if !Self::branch_commit_is_ancestor(repo_path, base, previous_hash).await? {
-                return Ok(None);
+                return Ok(false);
             }
         }
 
-        // 3. 只查询实际跟踪的远端分支。未找到或请求失败均由调用者按不可撤销处理。
+        Ok(true)
+    }
+
+    /// 核对实际跟踪的远端分支。上游移动时应刷新后重新确认。
+    async fn integration_upstream_matches_server(repo_path: &Path, upstream: &BranchUpstreamTarget, tracking_hash: &str) -> GitResult<bool> {
         let advertised_ref = Self::run_git_with_timeout(repo_path, &[
             "-c", "credential.interactive=false", "ls-remote", "--exit-code", "--refs", "--",
             upstream.remote.as_str(), upstream.remote_ref.as_str(),
         ], UPSTREAM_CHECK_TIMEOUT)
         .await?;
-        let matches_server = advertised_ref.trim_end().split_once('\t')
-            == Some((tracking_hash, upstream.remote_ref.as_str()));
-        Ok(matches_server.then(|| tracking_hash.to_owned()))
+        Ok(advertised_ref.trim_end().split_once('\t') == Some((tracking_hash, upstream.remote_ref.as_str())))
     }
 }

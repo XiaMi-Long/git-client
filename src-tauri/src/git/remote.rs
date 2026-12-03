@@ -468,7 +468,7 @@ impl GitExecutor {
         Ok(())
     }
 
-    /// 中止操作（merge / rebase / cherry-pick / 中间态 unmerged）
+    /// 中止操作（merge / rebase / cherry-pick / revert / 中间态 unmerged）
     pub async fn abort_operation(repo_path: &Path) -> GitResult<()> {
         // 检查是否在 rebase 状态
         let is_rebasing = Self::run_git_raw(Some(repo_path), &["status"])
@@ -487,6 +487,8 @@ impl GitExecutor {
             Self::run_git(repo_path, &["cherry-pick", "--abort"]).await?;
         } else if is_merging {
             Self::run_git(repo_path, &["merge", "--abort"]).await?;
+        } else if Self::is_reverting(repo_path).await? {
+            Self::run_git(repo_path, &["revert", "--abort"]).await?;
         } else {
             // 无操作标记文件，但可能存在 unmerged 残留（如 stash 应用冲突 / 外部合并后标记被清理）：
             // 完全放弃本次应用：恢复 unmerged 到 HEAD + 取消暂存 + 删除未跟踪文件（回到应用前状态）
@@ -545,7 +547,19 @@ impl GitExecutor {
         Ok(cherry_head.exists())
     }
 
-    /// 获取当前操作状态（冲突/rebase/merge/cherry-pick）
+    /// 检查反向提交是否中断。文件解决并暂存后，REVERT_HEAD 仍用于接续操作。
+    async fn is_reverting(repo_path: &Path) -> GitResult<bool> {
+        let git_dir = Self::run_git(repo_path, &["rev-parse", "--absolute-git-dir"]).await?;
+        Ok(Path::new(git_dir.trim_end()).join("REVERT_HEAD").try_exists()?)
+    }
+
+    /// 使用 Git 保留的反向提交消息继续，避免从桌面应用启动交互编辑器。
+    pub async fn revert_continue(repo_path: &Path) -> GitResult<()> {
+        Self::run_git(repo_path, &["-c", "core.editor=true", "revert", "--continue"]).await?;
+        Ok(())
+    }
+
+    /// 获取当前操作状态（冲突/rebase/merge/cherry-pick/revert）
     pub async fn get_operation_state(repo_path: &Path) -> GitResult<OperationState> {
         let is_rebasing = Self::is_rebasing(repo_path).await?;
         let is_merging = Self::is_merging(repo_path).await?;
@@ -558,6 +572,8 @@ impl GitExecutor {
             OperationState::CherryPicking
         } else if is_merging {
             OperationState::Merging
+        } else if Self::is_reverting(repo_path).await? {
+            OperationState::Reverting
         } else if has_conflict {
             OperationState::Conflict
         } else {
@@ -580,6 +596,8 @@ pub enum OperationState {
     Rebasing,
     /// cherry-pick 中
     CherryPicking,
+    /// 正在生成反向提交
+    Reverting,
     /// 有冲突
     Conflict,
 }

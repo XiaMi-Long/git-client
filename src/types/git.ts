@@ -67,18 +67,23 @@ export interface BranchPreviewInfo extends BranchInfo {
 }
 
 /** 用户二次确认绑定的合入操作。前端仅回传此快照，实际状态由 Git 重新校验。 */
-export interface IntegrationUndoTarget {
-  /** 选中提交所在的当前本地分支完整引用。 */
+export type IntegrationUndoTarget = {
+  /** 当前本地分支完整引用。 */
   branch_ref: string;
-  /** 合入结束时的分支顶端提交。 */
+  /** 确认时的分支顶端提交。 */
   head_hash: string;
-  /** 已核实的合入前提交，不一定是顶端提交的直接父节点。 */
-  previous_hash: string;
+  /** 右键选中的提交，已发布的提交可以早于分支顶端。 */
+  commit_hash: string;
   /** 确认期间不得改变的上游同步目标。 */
   upstream: BranchUpstreamTarget;
-  /** 确认时已与服务器核对的上游提交。 */
+  /** 本机记录的上游提交，执行前与服务器核对。 */
   upstream_hash: string;
-}
+} & (
+  /** 未推送的最新合入回到 reflog 记录的合入前提交。 */
+  | { mode: "local"; previous_hash: string }
+  /** 已发布的提交反向应用相对第一父节点的改动。 */
+  | { mode: "published"; first_parent: string; is_merge: boolean }
+);
 
 /** 存储（stash）条目 */
 export interface StashInfo {
@@ -185,7 +190,7 @@ export interface RemoteResult {
 }
 
 /** 当前 git 操作状态（对应后端 OperationState） */
-export type OperationState = "normal" | "merging" | "rebasing" | "cherrypicking" | "conflict";
+export type OperationState = "normal" | "merging" | "rebasing" | "cherrypicking" | "reverting" | "conflict";
 
 /** diff 行类型（对应后端 DiffLineType） */
 export type DiffLineType =

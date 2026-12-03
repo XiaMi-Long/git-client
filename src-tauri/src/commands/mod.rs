@@ -388,22 +388,30 @@ pub async fn git_cherry_pick(
         .map_err(|e| e.to_string())
 }
 
-/// 查找当前提交是否是可以撤销的最近一次未推送合入。
+/// 查询当前分支上的提交是否可以回退本地合入或生成反向提交。
 #[tauri::command]
 pub async fn git_get_integration_undo_target(
     path: String,
     branch_ref: String,
-    head_hash: String,
+    commit_hash: String,
 ) -> Result<Option<IntegrationUndoTarget>, String> {
-    GitExecutor::get_integration_undo_target(&to_path(&path), &branch_ref, &head_hash)
+    GitExecutor::get_integration_undo_target(&to_path(&path), &branch_ref, &commit_hash)
         .await
         .map_err(|e| e.to_string())
 }
 
-/// 按二次确认的分支和提交回退尚未推送的合入。
+/// 使用二次确认的快照取消合入，刷新前由后端重新核对该快照。
 #[tauri::command]
 pub async fn git_undo_integration(path: String, target: IntegrationUndoTarget) -> Result<(), String> {
     GitExecutor::undo_integration(&to_path(&path), &target)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 冲突解决并暂存后，继续生成反向提交。
+#[tauri::command]
+pub async fn git_revert_continue(path: String) -> Result<(), String> {
+    GitExecutor::revert_continue(&to_path(&path))
         .await
         .map_err(|e| e.to_string())
 }
@@ -717,6 +725,7 @@ pub fn all_commands() -> Vec<&'static str> {
         "git_cherry_pick_abort",
         "git_get_integration_undo_target",
         "git_undo_integration",
+        "git_revert_continue",
         "git_pull",
         "git_fetch",
         "git_push",

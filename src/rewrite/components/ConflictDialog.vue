@@ -1,7 +1,7 @@
 <!--
   @component ConflictDialog
   @description
-    merge / pull / cherry-pick 冲突处理弹窗：冲突文件列表、外部编辑器打开、标记已解决、
+    merge / pull / cherry-pick / revert 冲突处理弹窗：冲突文件列表、外部编辑器打开、标记已解决、
     检查冲突标记、继续和中止。外部编辑器负责文件内容，应用只做 Git 状态操作。
 
   @usage
@@ -37,6 +37,7 @@ const dialog = ref<HTMLElement | null>(null);
 
 const title = computed(() => {
   if (props.operation === "cherrypicking") return "挑拣冲突";
+  if (props.operation === "reverting") return "取消合并冲突";
   if (props.operation === "merging") return "合并冲突";
   if (props.operation === "rebasing") return "rebase 冲突";
   return "冲突处理";

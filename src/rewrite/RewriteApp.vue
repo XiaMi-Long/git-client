@@ -352,11 +352,15 @@ const commitUndoTarget = computed(() => {
   if (!target) {
     return null;
   }
-  const isCurrentTarget = currentBranch.value?.full_name === target.branch_ref && canCheckUndoIntegration(target.head_hash);
+  const branch = currentBranch.value;
+  const isCurrentTarget = branch?.full_name === target.branch_ref
+    && branch.commit_hash === target.head_hash
+    && canCheckUndoIntegration(target.commit_hash);
   return isCurrentTarget ? target : null;
 });
 const conflictLabel = computed(() => {
   if (gitOperation.value === "cherrypicking") return "挑拣冲突";
+  if (gitOperation.value === "reverting") return "取消合并冲突";
   if (gitOperation.value === "merging") return "合并冲突";
   if (gitOperation.value === "rebasing") return "rebase 冲突";
   if (gitOperation.value === "conflict") return "冲突";
@@ -1671,14 +1675,17 @@ async function cherryPickCommit(commit: CommitInfo): Promise<void> {
 
 /**
  * 先用已加载的仓库状态过滤右键目标，避免每个提交都发起 Git 查询。
- * @param headHash - 用户右键选中的提交哈希
+ * @param commitHash - 用户右键选中的提交哈希
  * @returns 选中提交是否有资格进一步核对能否撤销
  */
-function canCheckUndoIntegration(headHash: string): boolean {
+function canCheckUndoIntegration(commitHash: string): boolean {
   const branch = currentBranch.value;
-  const isCurrentUnpushedHead = !!branch?.upstream && branch.ahead > 0 && branch.commit_hash === headHash;
+  const isPending = commitStore.unpushedHashes.has(commitHash);
+  const canCheckCommit = !!branch?.upstream && (
+    branch.behind === 0 || (branch.ahead > 0 && branch.commit_hash === commitHash)
+  ) && (!isPending || branch.commit_hash === commitHash);
   const isWorktreeReady = !!activeRepo.value?.status && !hasWorkingChanges.value && gitOperation.value === "normal";
-  return isCurrentUnpushedHead && isWorktreeReady && !syncDisabled.value;
+  return canCheckCommit && isWorktreeReady && !syncDisabled.value;
 }
 
 /**
@@ -1714,7 +1721,7 @@ async function openCommitContext(event: MouseEvent, commit: CommitInfo, index: n
 }
 
 /**
- * 二次确认已核实的本地合入，将默认焦点放在取消按钮，降低键盘误操作风险。
+ * 二次确认已核实的撤销方式，并将默认焦点放在取消按钮。
  * @returns 确认框出现并移动焦点后完成
  */
 async function openUndoIntegrationDialog(): Promise<void> {
@@ -1730,8 +1737,8 @@ async function openUndoIntegrationDialog(): Promise<void> {
 }
 
 /**
- * 使用已确认的仓库和提交执行回退；失败时只显示一次已有的 Git 操作反馈。
- * @returns 回退和状态刷新结束时完成
+ * 使用已确认的仓库和提交执行撤销，反向提交有冲突时进入统一处理。
+ * @returns 撤销和状态刷新结束时完成
  */
 async function confirmUndoIntegration(): Promise<void> {
   const dialog = undoIntegrationDialog.value;
@@ -1744,7 +1751,9 @@ async function confirmUndoIntegration(): Promise<void> {
   }
   undoIntegrationDialog.value = null;
   const result = await actions.undoIntegration(dialog.path, dialog.target);
-  if (!result.ok) {
+  if (activeRepo.value?.path === dialog.path && gitOperation.value === "reverting") {
+    openConflictDialog();
+  } else if (!result.ok) {
     showActionResult(result);
   }
 }
@@ -2937,14 +2946,11 @@ onUnmounted(() => {
       <button v-if="commitMenu.commit.subject.trim()" class="menu-item" type="button" @click="openSimilarCommitSearch"><span>查询相似提交</span></button>
       <button class="menu-item" type="button" @click="cherryPickCommit(commitMenu.commit)"><span>Cherry-pick 到当前分支</span></button>
       <button class="menu-item" type="button" @click="openCreateFromCommitDialog(commitMenu.commit)"><span>以此为基线创建新分支…</span></button>
+      <button v-if="commitUndoTarget" class="menu-item danger" type="button" @click="openUndoIntegrationDialog"><span>取消本次合并</span></button>
       <div class="menu-sep"></div>
       <button class="menu-item" type="button" @click="copyCommitMessage(commitMenu.commit)"><span>复制提交信息</span></button>
       <button class="menu-item" type="button" @click="copyText(commitMenu.commit.short_hash, '已复制短哈希'); commitMenu = null"><span>复制短哈希</span></button>
       <button class="menu-item" type="button" @click="copyText(commitMenu.commit.hash, '已复制完整哈希'); commitMenu = null"><span>复制完整哈希</span></button>
-      <template v-if="commitUndoTarget">
-        <div class="menu-sep"></div>
-        <button class="menu-item danger" type="button" @click="openUndoIntegrationDialog"><span>取消本次合并</span></button>
-      </template>
     </div>
 
     <div v-if="branchMenu" class="context-menu" :style="{ left: `${branchMenu.x}px`, top: `${branchMenu.y}px` }" role="menu">
@@ -3012,7 +3018,10 @@ onUnmounted(() => {
         @keydown.esc.stop.prevent="undoIntegrationDialog = null"
       >
         <h2 id="undo-integration-title" class="action-title">取消本次合并</h2>
-        <p id="undo-integration-description" class="action-desc">当前分支将回到合入前，本次合入的改动将被移除。</p>
+        <p v-if="undoIntegrationDialog.target.mode === 'published'" id="undo-integration-description" class="action-desc">
+          将为提交 {{ undoIntegrationDialog.target.commit_hash.slice(0, 7) }} 生成反向提交。推送后，选中提交引入的改动会从远程分支撤销。
+        </p>
+        <p v-else id="undo-integration-description" class="action-desc">当前分支将回到合入前，本次合入的改动将被移除。</p>
         <div class="action-actions">
           <button
             ref="undoIntegrationCancel"
